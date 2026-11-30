@@ -7,8 +7,11 @@ function announceScreen(message){screenStatus.textContent=message;screenStatus.d
 function updateLayout(){
  const coarse=matchMedia('(pointer:coarse)').matches;
  const rotated=coarse&&innerHeight>innerWidth;
- document.body.dataset.layout=rotated?'rotated-landscape':'horizontal';
+ const next=rotated?'rotated-landscape':'horizontal';
+ const changed=document.body.dataset.layout!==next;
+ document.body.dataset.layout=next;
  document.body.dataset.touch=String(coarse);
+ if(changed&&state.mode==='coulomb')renderCoulomb();
 }
 async function lockLandscape(){
  if(!matchMedia('(pointer:coarse)').matches||!screen.orientation?.lock)return;
