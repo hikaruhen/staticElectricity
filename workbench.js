@@ -573,10 +573,11 @@ function freeFlightValid(f){
  if(f.from!=='earth'&&!bench.objects.includes(f.from)&&!freeConductors().includes(f.from))return false;
  if(f.to!=='earth'&&!bench.objects.includes(f.to)&&!freeConductors().includes(f.to))return false;
  if(f.reason==='ground'){
-  if(freeGroundOwner()!==f.via)return false;const delta=freeGroundTarget(f.via)-f.ownerBefore;
+  if(freeGroundOwner()!==f.via)return false;if(f.network){const n=conductorNetworks().find(n=>n.grounded&&n.members.has(f.via)&&n.nodes.length>1);if(!n)return false;const delta=[...n.targets.values()].reduce((a,b)=>a+b,0)-n.nodes.reduce((a,o)=>a+networkCharge(o),0);return delta!==0&&((delta>0)===(f.from===f.via));}const delta=freeGroundTarget(f.via)-f.ownerBefore;
   return Math.abs(delta)>EPS&&((delta>0)===(f.from===f.via));
  }
  if(f.reason==='friction')return bench.objects.includes(f.from)&&bench.objects.includes(f.to)&&touchingMaterials(f.from,f.to);
+ if(f.reason==='induction-network'){if(!freeTouch(f.from,f.to))return false;const n=conductorNetworks().find(n=>n.members.has(f.from)&&n.members.has(f.networkReceiver));return !!n&&networkCharge(f.from)<n.targets.get(f.from)&&networkCharge(f.networkReceiver)>n.targets.get(f.networkReceiver);}
  return freeTouch(f.from,f.to);
 }
 function freeTick(t){
@@ -589,22 +590,23 @@ function freeTick(t){
  if(bench.flight){const f=bench.flight;
   if(!freeFlightValid(f)){cancelFreeFlight();renderFreeBench();}
   else if(t-f.start>=f.duration){changeFreeElectrons(f.to,1);bench.flight=null;syncFreeBench();renderFreeBench();}
-  else if(state.show){const pos=freeFlightPosition(t);$('singleElectron')?.setAttribute('transform',`translate(${pos.x} ${pos.y})`);}
+  else if(state.show){const pos=freeFlightPosition(t);$('singleElectron')?.setAttribute('transform',`translate(${pos.x} ${pos.y})`);$('singleElectron')?.setAttribute('data-transfer-progress',String(clamp((t-f.start)/f.duration,0,1)));}
  }
  if(bench.flight)return;
- const ground=freeGroundOwner();if(ground){const delta=freeGroundTarget(ground)-freeCharge(ground);
+ const networks=conductorNetworks();
+ if(advanceConductorNetwork(networks)){renderFreeBench();return;}
+ const ground=freeGroundOwner();if(ground&&!networks.some(n=>n.nodes.length>1&&n.nodes.includes(ground))){const delta=freeGroundTarget(ground)-freeCharge(ground);
   if(Math.abs(delta)>EPS){freeStart(delta>0?ground:'earth',delta>0?'earth':ground,'ground',Math.abs(delta),ground);renderFreeBench();return;}
  }
  bench.contact=null;
  for(const {a,b}of pairs){
   const key=a.uid+':'+b.uid;let contact=bench.free.contacts.get(key);
   const conductor=b.base!==undefined||b.id==='ball';
+  if(conductor){const network=networks.find(n=>n.nodes.includes(a)&&n.nodes.includes(b));contact={a,b,target:network?.targets.get(a)??freeCharge(a),settled:!!network?.settled};bench.free.contacts.set(key,contact);bench.contact=contact;continue;}
   if(!contact){
    const qa=freeCharge(a),qb=freeOwnerCharge(b);
    let target=qa;
-   if(conductor){
-    target=integerContactTarget(a,b);
-   }else if(qb!==0){
+   if(qb!==0){
     // Insulator transfers only a small local share strictly toward equilibrium, never uphill.
     const eq=integerContactTarget(a,b),diff=eq-qa;
     if(Math.sign(diff)===Math.sign(qb)&&Math.abs(diff)>=1){
@@ -615,7 +617,6 @@ function freeTick(t){
    contact={a,b,target,settled:false};bench.free.contacts.set(key,contact);
   }
   bench.contact=contact;
-  if(conductor)contact.target=integerContactTarget(a,b);
   const delta=freeCharge(a)-contact.target;
   if(Math.abs(delta)>EPS){freeStart(delta>0?b:a,delta>0?a:b,'contact',Math.abs(delta));renderFreeBench();return;}
   contact.settled=true;
@@ -698,7 +699,7 @@ function drawFreeSphere(c){
  g.append(el('rect',{x:-16,y:c.r-3,width:32,height:55,fill:'#bac8bf'}),el('circle',{r:c.r,fill:'#dae7e5',stroke:'#638783','stroke-width':3}));
  if(state.show){ionSlots.forEach((pos,i)=>chargeText(g,pos.x,pos.y,true,{'data-sphere-ion':i,'data-metal-ion':'sphere:'+c.uid,'data-conductor-ion':c.uid,'data-charge-weight':1}));drawMetalElectronCloud(g,c);}
  g.append(
-  el('text',{x:0,y:-c.r-24,class:'benchLabel',stroke:'#f0f4ea','stroke-width':5,'paint-order':'stroke','data-target-charge':freeCharge(c)},'金屬球 · '+chargeLabel(freeCharge(c))),
+  el('text',{x:0,y:-c.r-24,class:'benchLabel',stroke:'#f0f4ea','stroke-width':5,'paint-order':'stroke','data-target-charge':freeCharge(c)},sphereBenchName(c)+' · '+chargeLabel(freeCharge(c))),
   el('text',{x:0,y:c.r+74,'text-anchor':'middle','font-size':15,fill:'#54706c',stroke:'#f0f4ea','stroke-width':4,'paint-order':'stroke'},'絕緣支架')
  );
  freeRemoveHandle(g,c,c.r+16,-c.r-4);return g;
@@ -726,18 +727,20 @@ function renderFreeBench(){
  if(bench.free.earth)for(const c of electricalConductors()){const t=freeTerminal(c);svg.append(el('circle',{cx:t.x,cy:t.y,r:13,fill:'#fff',stroke:'#368069','stroke-width':3,'data-terminal':c.uid}));}
  if(bench.free.earth){const clip=el('g',{'data-clip':true,transform:`translate(${end.x} ${end.y})`,tabindex:0,role:'button','aria-label':'拖綠夾到接點接地，拖開斷地',class:'groundClip'});clip.append(el('circle',{r:30,fill:'transparent','pointer-events':'all'}),el('circle',{r:21,fill:'#e1f2dd',stroke:'#368069','stroke-width':3}),el('path',{d:'M-9 -10L9 10M9 -10L-9 10',stroke:'#368069','stroke-width':4}));svg.append(clip);}
  if(state.show)for(const c of freeConductors()){if(c.internal){const f=c.internal,pos=scopeInternalPosition(c),g=internalNodes.get(String(f.id))||makeInternalElectron(c);g.setAttribute('transform',`translate(${pos.x} ${pos.y})`);g.dataset.progress=String(f.progress);g.dataset.internalDirection=f.dir*(f.returning?-1:1)>0?'leaf-to-cap':'cap-to-leaf';svg.append(g);}}
- if(bench.flight&&state.show){const p=freeFlightPosition(performance.now()),id=String(bench.flight.id),g=externalNode?.dataset.externalFlight===id?externalNode:el('g',{id:'singleElectron','data-external-flight':id});if(!g.childNodes.length){chargeText(g,0,0,false);g.append(el('text',{x:0,y:-20,'font-size':14,fill:'#176bb5',stroke:'#f0f4ea','stroke-width':4,'paint-order':'stroke'},Number(bench.flight.amount.toFixed(4))+' 格'));}g.setAttribute('transform',`translate(${p.x} ${p.y})`);svg.append(g);}
+ if(bench.flight&&state.show){const p=freeFlightPosition(performance.now()),id=String(bench.flight.id),g=externalNode?.dataset.externalFlight===id?externalNode:el('g',{id:'singleElectron','data-external-flight':id,'data-transfer-reason':bench.flight.reason});if(!g.childNodes.length){chargeText(g,0,0,false);g.append(el('text',{x:0,y:-20,'font-size':14,fill:'#176bb5',stroke:'#f0f4ea','stroke-width':4,'paint-order':'stroke'},Number(bench.flight.amount.toFixed(4))+' 格'));}g.setAttribute('transform',`translate(${p.x} ${p.y})`);svg.append(g);}
  if(focus)svg.querySelector(`[data-conductor="${focus}"]`)?.focus({preventScroll:true});
  const selected=String(bench.selected||'');$('removeSelected').disabled=!(bench.objects.some(o=>o.uid===bench.selected)||freeConductors().some(c=>'conductor:'+c.uid===selected)||(selected==='earth'&&!!bench.free.earth));
  const totalSys=Number(freeSystemCharge().toFixed(4)),imported=Number(bench.importedCharge.toFixed(4)),diff=Number((totalSys-imported).toFixed(4));
  const conservationLine=Math.abs(imported)<EPS?`電荷守恆：系統總淨電荷 ${chargeLabel(totalSys)}`:`電荷守恆：系統總電荷 ${chargeLabel(totalSys)} ＝ 帶入 ${chargeLabel(imported)}（差值 ${diff}）`;
  $('benchRead').textContent=[
   ...bench.objects.map(o=>kind(o.id).name+'：'+chargeLabel(objectCharge(o))+(owner===o?'（接地中）':'')),
-  ...freeConductors().map(c=>(c.type==='scope'?'驗電器':'金屬球（支架）')+'：'+chargeLabel(freeCharge(c))+(owner===c?'（接地中）':'')),
+  ...freeConductors().map(c=>(c.type==='scope'?'驗電器':sphereBenchName(c)+'（支架）')+'：'+chargeLabel(freeCharge(c))+(owner===c?'（接地中）':'')),
   bench.free.earth?'大地：'+chargeLabel(bench.earth):'大地：尚未加入',
+  ...conductorNetworkReadout(),
   conservationLine
  ].join('\n');
- $('status').textContent=!bench.objects.length&&!freeConductors().length&&!bench.free.earth?'桌面是空的，請從右側拖入材料、導體或大地開始。':bench.flight?'電子沿實際接觸或接地路徑逐格轉移；分開即取消未完成轉移。':freeConductors().some(c=>c.internal)?'帽、導桿與金箔間的電子正重分布；張角跟隨目前兩葉電荷。':owner?'接地中：先斷地再移開來源可留下異號電；先移開則電子回流。':wholeMetalMessage();
+ $('status').textContent=!bench.objects.length&&!freeConductors().length&&!bench.free.earth?'桌面是空的，請從右側拖入材料、導體或大地開始。':bench.flight?'電子沿實際接觸或接地路徑逐格轉移；分開即取消未完成轉移。':freeConductors().some(c=>c.internal)?'帽、導桿與金箔間的電子正重分布；張角跟隨目前兩葉電荷。':owner?'接地中：先斷地再移開來源可留下異號電；先移開則電子回流。':conductorNetworkMessage()||wholeMetalMessage();
+ const snapshot=readConductorNetwork();svg.setAttribute('data-network-version',snapshot.version);svg.setAttribute('data-conductor-networks',JSON.stringify(snapshot.networks));svg.setAttribute('data-network-nodes',JSON.stringify(snapshot.nodes));svg.setAttribute('data-network-transfer',JSON.stringify(snapshot.transfer));svg.setAttribute('data-charge-balance',String(snapshot.balance));
 }
 Object.assign(window.directBench,{freeCharge,freeField,freeLeafState,freeSystemCharge,freeCenter,freeTerminal,toggleFreeMotion});
 
@@ -885,3 +888,76 @@ function wholeMetalMessage(){
  return bench.free.motion?'放手觀察中：帶電金屬球會依電力移動；切回「固定球位」較方便操作感應與接地。':'固定球位中：箭頭示意金屬球間的整球電力，可安心操作感應與接地。';
 }
 Object.assign(window.directBench,{wholeMetalNodes,wholeMetalPair,wholeMetalForces});
+
+// Contact components conduct as a single system. External potential differences,
+// rather than independent pairwise averaging, drive the conserved redistribution.
+function sphereBenchName(c){return '金屬球 '+String.fromCharCode(65+freeConductors().filter(n=>n.type==='sphere').indexOf(c));}
+function networkCharge(c){return freeOwnerCharge(c)-(bench.flight?.reserved&&bench.flight.from===c?1:0);}
+function networkExternalPotential(c,members){
+ const p=freeEndpoint(c);let potential=0;
+ for(const o of [...bench.objects,...freeConductors()]){if(members.has(o))continue;const q=networkCharge(o);if(!q)continue;const other=freeEndpoint(o),distance=Math.max(1,Math.hypot(p.x-other.x,p.y-other.y)),cutoff=freeRadius(c)+freeRadius(o)+220;
+  // Finite-range, inverse-distance teaching potential; far sources restore the
+  // original zero-field sharing, and equal potentials cannot split net charge.
+  potential+=q*220*Math.max(0,1/distance-1/cutoff);
+ }
+ return potential;
+}
+function networkTargets(nodes,potentials,grounded){
+ const total=nodes.reduce((sum,n)=>sum+networkCharge(n),0),targets=new Map();
+ if(grounded){nodes.forEach(n=>targets.set(n,clamp(integerCharge(-n.capacity*potentials.get(n)),-n.base,n.base)));return targets;}
+ let lo=Math.min(...nodes.map(n=>potentials.get(n)-n.base/n.capacity))-1,hi=Math.max(...nodes.map(n=>potentials.get(n)+n.base/n.capacity))+1;
+ for(let i=0;i<60;i++){const mu=(lo+hi)/2,sum=nodes.reduce((a,n)=>a+clamp(n.capacity*(mu-potentials.get(n)),-n.base,n.base),0);if(sum<total)lo=mu;else hi=mu;}
+ const mu=(lo+hi)/2;
+ for(const n of nodes){const ideal=clamp(n.capacity*(mu-potentials.get(n)),-n.base,n.base);targets.set(n,Math.floor(ideal+1e-9));}
+ let remaining=total-[...targets.values()].reduce((a,b)=>a+b,0);
+ const tiePolarity=Math.sign(total)||Math.sign([...potentials.values()].reduce((best,v)=>Math.abs(v)>Math.abs(best)?v:best,0))||1;
+ const order=[...nodes].filter(n=>targets.get(n)<n.base).sort((a,b)=>{const cost=(targets.get(a)+.5)/a.capacity+potentials.get(a)-((targets.get(b)+.5)/b.capacity+potentials.get(b));return Math.abs(cost)>1e-8?cost:tiePolarity*String(a.uid).localeCompare(String(b.uid));});
+ for(const n of order){if(remaining--<=0)break;targets.set(n,targets.get(n)+1);}
+ return targets;
+}
+function conductorNetworks(){
+ if(state.mode!=='induction'||!bench.free)return [];
+ const nodes=electricalConductors(),adj=new Map(nodes.map(n=>[n,[]]));
+ for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++)if(freeTouch(nodes[i],nodes[j])){adj.get(nodes[i]).push(nodes[j]);adj.get(nodes[j]).push(nodes[i]);}
+ const unseen=new Set(nodes),out=[],ground=freeGroundOwner();
+ while(unseen.size){const first=unseen.values().next().value,members=new Set([first]),queue=[first];unseen.delete(first);
+  for(let i=0;i<queue.length;i++)for(const next of adj.get(queue[i]))if(unseen.delete(next)){members.add(next);queue.push(next);}
+  const group=[...members],potentials=new Map(group.map(n=>[n,networkExternalPotential(n,members)])),grounded=members.has(ground),targets=group.length>1?networkTargets(group,potentials,grounded):new Map(group.map(n=>[n,networkCharge(n)]));
+  const settled=group.every(n=>freeOwnerCharge(n)===targets.get(n))&&!(bench.flight&&(members.has(bench.flight.from)||members.has(bench.flight.to)||members.has(bench.flight.via)));out.push({nodes:group,members,adj,potentials,targets,grounded,ground:grounded?ground:null,settled});
+ }
+ return out;
+}
+function advanceConductorNetwork(networks){
+ for(const n of networks){if(n.nodes.length<2)continue;
+  for(const {a,b}of freePairs())if(n.members.has(a)&&n.members.has(b)){const c={a,b,target:n.targets.get(a),settled:n.settled};bench.free.contacts.set(a.uid+':'+b.uid,c);bench.contact=c;}
+  if(n.grounded){const total=n.nodes.reduce((s,o)=>s+freeOwnerCharge(o),0),goal=[...n.targets.values()].reduce((a,b)=>a+b,0),delta=goal-total;
+   if(delta){freeStart(delta>0?n.ground:'earth',delta>0?'earth':n.ground,'ground',1,n.ground);bench.flight.network=true;return true;}
+  }
+  // BFS routes each electron over one existing contact edge, including chains.
+  for(const receiver of n.nodes){if(freeOwnerCharge(receiver)<=n.targets.get(receiver))continue;const parent=new Map([[receiver,null]]),queue=[receiver];let donor=null;
+   for(let i=0;i<queue.length&&!donor;i++){const current=queue[i];if(freeOwnerCharge(current)<n.targets.get(current)){donor=current;break;}for(const next of n.adj.get(current))if(!parent.has(next)){parent.set(next,current);queue.push(next);}}
+   if(donor){const to=parent.get(donor);freeStart(donor,to,'induction-network',1);bench.flight.network=true;bench.flight.networkReceiver=receiver;return true;}
+  }
+ }
+ return false;
+}
+function conductorNetworkReadout(){
+ const lines=[];for(const n of conductorNetworks()){if(n.nodes.length<2)continue;const spheres=n.nodes.filter(o=>o.type==='sphere');if(spheres.length<2)continue;
+  lines.push('導通：'+spheres.map(sphereBenchName).join(' ↔ ')+(n.settled?'（已平衡）':'（電子重分布中）'));
+ }
+ return lines;
+}
+function conductorNetworkMessage(){
+ const spheres=freeConductors().filter(o=>o.type==='sphere');if(spheres.length<2)return '';
+ const connected=conductorNetworks().find(n=>n.nodes.filter(o=>o.type==='sphere').length>=2);
+ if(!connected){const qs=spheres.map(freeCharge);return qs.length===2&&qs[0]+qs[1]===0&&qs[0]*qs[1]<0?'兩球已分開，沒有跨球通路。移開帶電來源後，觀察異號電荷是否保留。':'兩球目前未接觸，不會跨球流通；各球保留當下淨電荷。';}
+ if(connected.grounded)return '接觸導體已導通並接地；電子可經接地線及兩球接點流通。';
+ const total=connected.nodes.reduce((sum,n)=>sum+networkCharge(n),0),targets=[...connected.targets.values()];
+ const closedPair=connected.nodes.length===2&&connected.nodes.every(o=>o.type==='sphere')&&!freePairs().some(({a,b})=>connected.members.has(a)!==connected.members.has(b));
+ if(closedPair&&total===0){if(targets.some(q=>q>0)&&targets.some(q=>q<0))return '兩球接觸導通：保持帶電來源靠近，先拖開兩球，再移開來源，可留下等量異號電。';return '兩球接觸導通：將帶電來源靠近其中一球（不要碰到），觀察電子穿過兩球接點。';}
+ return '導體接觸導通：電子依總電量與附近電荷重分布，分開後各自保留當下淨電荷。';
+}
+function readConductorNetwork(){
+ return {version:'v8.1',mode:state.mode,nodes:electricalConductors().map(n=>({id:n.uid,name:n.type==='sphere'?sphereBenchName(n):n.id==='ball'?'帶電來源球':'驗電器',x:n.x,y:n.y,q:freeOwnerCharge(n),electrons:n.e})),networks:conductorNetworks().map(n=>({ids:n.nodes.map(o=>o.uid),edges:n.nodes.flatMap(a=>n.adj.get(a).filter(b=>String(a.uid)<String(b.uid)).map(b=>[a.uid,b.uid])),grounded:n.grounded,settled:n.settled,targets:n.nodes.map(o=>({id:o.uid,q:n.targets.get(o),externalPotential:n.potentials.get(o)}))})),transfer:bench.flight?{id:bench.flight.id,reason:bench.flight.reason,from:bench.flight.from==='earth'?'earth':bench.flight.from.uid,to:bench.flight.to==='earth'?'earth':bench.flight.to.uid,amount:bench.flight.amount,transit:bench.flight.reserved?-1:0,progress:clamp((performance.now()-bench.flight.start)/bench.flight.duration,0,1),touching:bench.flight.reason==='ground'?null:freeTouch(bench.flight.from,bench.flight.to)}:null,balance:freeSystemCharge()-bench.importedCharge};
+}
+Object.assign(window.directBench,{readConductorNetwork});
